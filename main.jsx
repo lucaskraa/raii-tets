@@ -1,0 +1,273 @@
+import {Styles} from './Styles.jsx';
+import {audioKey,recalled,fingerprint,recallFingerprint,rememberFingerprint} from './identify.js';
+import {opening} from './opening.js';
+import {outputFrameAtClipTime,projectClock} from './clock.js';
+import {moreCovers,identity,catalog,recognize,fetchArt,storeMatch} from './identify.js';
+import {Folder} from "./Folder.jsx";
+import React,{useState,useRef,useEffect} from 'react';
+import {createRoot} from 'react-dom/client';
+import {Player} from '@remotion/player';
+import {Audio,Sequence,useCurrentFrame,useVideoConfig} from 'remotion';
+import {matches,jacket,referenceLines,referenceMetadata} from './reference.js';
+import {tags} from './tags.js';
+import {phrases,highlight,syncShift,timed,suspicious,lookup,subtitleRows} from './lyrics.js';
+import {upload,art,encode,vocalSamples} from './browser.js';
+import {paint} from './paint.js';
+import {initial,palettes,dimensions} from './model.js';
+import './style.css';
+import {direct,names} from './director.js';
+import {ready,urls} from './photos.js';
+function Scene({project}){
+ const frame=useCurrentFrame(),{width,height}=useVideoConfig(),ref=useRef(null);
+ const scale=width>height?.5:Math.min(1,720/Math.min(width,height));
+ React.useLayoutEffect(()=>paint(ref.current.getContext('2d'),project,frame,art()),[project,frame]);
+ return <><canvas ref={ref} width={width*scale} height={height*scale} style={{width:"100%",height:"100%"}}/>{project.audioUrl&&<Sequence from={project.open.silent} layout="none"><Audio src={project.audioUrl} trimBefore={project.open.trim}/></Sequence>}</>
+}
+function App(){
+ const [settings,setP]=useState({...initial,layout:'record',format:'vertical'}),[audio,setAudio]=useState(null),[cover,setCover]=useState(null),[busy,setBusy]=useState(''),[error,setError]=useState(''),[job,setJob]=useState(null),[frame,setFrame]=useState(0),[playing,setPlaying]=useState(false);
+ const pending=useRef(false),autoCut=useRef(false),cues=useRef([]);
+ const [choice,choose]=useState('60'),pastCuts=useRef([]);
+ function selectCut(mode,another=false){
+ pastCuts.current=another?[...pastCuts.current,settings.start].slice(-4):[];
+ choose(mode);autoCut.current=false;
+ const cut=mode==='all'?{start:0,duration:audio.duration}:highlight(audio.analysis,audio.duration,cues.current,Number(mode),pastCuts.current);
+ player.current?.seekTo(0);setP(x=>({...x,...cut}))
+ }
+ const [last,setLast]=useState(null),[sent,setSent]=useState(false);
+ const rendering=job?.status==='rendering';
+ const [loaded,setLoaded]=useState(false);
+ useEffect(()=>{Promise.allSettled([['Condensed','oswald'],['Display','bodoni-moda'],['Sleeve','josefin-sans'],['Heavy','../anton'],['Script','pacifico']].map(async ([family,file])=>{
+ const face=await new FontFace(family,'url(./type/'+file+'.woff2)').load();document.fonts.add(face)
+ })).then(()=>setLoaded(true))},[]);
+ const [keepCut,setKeepCut]=useState(true);
+ const [online,setOnline]=useState(true);
+ const [autoExport,setAutoExport]=useState(false);
+ const [demo,setDemo]=useState(false);
+ const [soundID,setSoundID]=useState(null),[token,setToken]=useState(''),[credit,setCredit]=useState('');
+ const [artNote,note]=useState('');
+ async function findArt(info,duration,keep){
+ setBusy('art');note('Buscando arte do álbum…');
+ async function apply(images){
+ if(keep)return true;
+ if(!images?.length)return false;
+ try{
+ const high=images.find(u=>u.includes('1200x1200'));
+ const file=high?await fetchArt(high).catch(()=>Promise.any(images.filter(u=>u!==high).map(fetchArt))):await Promise.any(images.map(fetchArt));
+ const img=await upload('cover',file);
+ setP(x=>({...x,coverUrl:img.url,coverId:img.id}));setCover('Capa do álbum');note('Capa encontrada');return true
+ }catch{return false}
+ }
+ if(info.images?.length&&await apply(info.images))return info;
+ const item=await storeMatch(info,duration).catch(()=>null);
+ if(!await apply(item?.images)&&!await apply(await moreCovers(info)))note('Capa não encontrada. Confira artista e faixa ou importe uma imagem.');
+ return item?{...info,...item}:info
+ }
+ async function identify(base,duration,start,bySound,keep){
+ let info=base;
+ if(online||bySound){
+ setBusy('catalog');
+ const item=await storeMatch(base,duration).catch(()=>null);
+ if(item){setCredit(item.source);return await findArt({...base,...item},duration,keep)}
+ }
+ if(bySound&&token.trim()){
+ const length=Math.min(12,duration);
+ const at=Math.min(duration-length,Math.max(0,start));
+ const alt=Math.min(duration-length,duration*(at<duration*.45?.63:.22));
+ const offsets=Math.abs(alt-at)>=length?[at,alt]:[at];
+ try{
+ for(const [index,offset] of offsets.entries()){
+ setBusy(index?'retrying':'identifying');
+ const hit=await recognize(await vocalSamples(offset,length),token);
+ if(hit){setCredit(hit.source);return await findArt(hit,duration,keep)}
+ }
+ info={...base,source:'Sem correspondência pelo som. '+base.source};
+ }catch(e){info={...base,source:(e.message.startsWith('AudD')?e.message:e.name==='TimeoutError'?'O serviço demorou. Tente de novo.':'Falha de conexão com o AudD.')+' '+base.source}}
+ }
+ if((online||bySound)&&base.source!=='Metadados da faixa'){
+ setBusy('catalog');
+ try{info=(await catalog(base,duration))||info}catch{}
+ }
+ setCredit(info.source);
+ return (online||bySound)?findArt(info,duration,keep):info
+ }
+ async function artOnly(){
+ if(!audio||busy)return;
+ try{await findArt(settings,audio.duration,false)}finally{setBusy('')}
+ }
+ async function again(){
+ if(!audio||busy)return;
+ setError('');
+ try{
+ const id=await identify({title:settings.title,artist:settings.artist,source:'Confira o título e o artista.'},audio.duration,settings.start+(player.current?.getCurrentFrame()||0)/settings.fps-opening(settings).lead,true,!!settings.coverUrl);
+ setCredit(id.source);setOnline(true);
+ if(id.artist!==settings.artist||id.title!==settings.title){
+ setP(x=>({...x,artist:id.artist,title:id.title,year:id.year||x.year}));
+ }
+ if(!audio.subtitles)retry(x=>x+1)
+ }finally{setBusy('')}
+ }
+ const [language,setLanguage]=useState('auto');
+ const [voice,setVoice]=useState(''),[attempt,retry]=useState(0),[listening,setListening]=useState(false);
+ useEffect(()=>{
+ if(!audio)return;
+ if(busy==='audio'||busy==='retrying'||busy==='identifying'||busy==='catalog'||busy==='art')return;
+ let closed=false,worker,timeout;const controller=new AbortController();
+ const finish=(msg)=>{if(closed)return;clearTimeout(timeout);worker?.terminate();pending.current=true;setListening(false);setVoice(msg)};
+ pending.current=false;setListening(true);setVoice('Preparando letra automática…');
+ setP(x=>({...x,lines:[],captionText:''}));
+ const timer=setTimeout(async()=>{
+ try{
+ if(audio.subtitles){
+ cues.current=audio.subtitles;
+ if(autoCut.current){
+ autoCut.current=false;
+ const cut=highlight(audio.analysis,audio.duration,cues.current);
+ if(cut.start!==settings.start||cut.duration!==settings.duration){
+ player.current?.seekTo(0);setP(x=>({...x,...cut}));return
+ }
+ }
+ const lines=timed(audio.subtitles,settings.start,settings.duration);
+ setP(x=>({...x,lines,captionText:lines.map(l=>l.time.toFixed(2)+' | '+l.text).join('\n')}));
+ finish(lines.length?'Legenda importada · '+lines.length+' frases.':'Sem frases neste recorte. Ajuste o início.');return
+ }
+ if(audio.reference){
+ const lines=referenceLines(settings.start,settings.duration);
+ setP(x=>({...x,lines,captionText:lines.map(l=>l.time.toFixed(2)+' | '+l.text).join('\n')}));
+ finish('Bam Bam · '+lines.length+' blocos marcados pelo vídeo original.');return
+ }
+ 
+ if(closed)return;
+ let full=audio.meta.synced||[];
+ let source='Letra sincronizada do arquivo.';
+ if(!full.length&&online&&settings.artist&&settings.title){
+ setVoice('Buscando letra sincronizada…');
+ const stop=setTimeout(()=>controller.abort(),24000);
+ const rows=await lookup(identity(settings.artist+' - '+settings.title,settings),audio.duration,controller.signal).catch(()=>[]);
+ clearTimeout(stop);if(closed)return;
+const shift=syncShift(audio.analysis,rows);
+ full=rows.map(r=>({...r,time:Math.max(0,r.time+shift)}));
+ source='LRCLIB · frases sincronizadas'+(shift?' · ajuste '+Math.round(shift*1000)+' ms':'');
+ }
+ cues.current=full;
+ if(autoCut.current&&full.length){
+ autoCut.current=false;
+ const cut=highlight(audio.analysis,audio.duration,full);
+ if(cut.start!==settings.start||cut.duration!==settings.duration){
+ player.current?.seekTo(0);setP(x=>({...x,...cut}));return
+ }
+ }
+ const supplied=timed(full,settings.start,settings.duration);
+ if(supplied.length){setP(x=>({...x,lines:supplied,captionText:supplied.map(l=>l.time.toFixed(2)+' | '+l.text).join('\n')}));finish(source);return}
+ const samples=await vocalSamples(settings.start,settings.duration);
+ if(closed)return;
+ worker=new Worker('./voice-v9.js',{type:'module'});
+ timeout=setTimeout(()=>finish('A IA demorou demais. Tente de novo ou use o campo manual.'),240000);
+ worker.onerror=()=>finish('Não foi possível iniciar a IA.');
+ worker.onmessage=({data})=>{
+ if(closed)return;
+ if(data.status){setVoice(data.status);return}
+ if(data.error){console.warn(data.error);finish('Falha ao carregar ou executar o reconhecimento. Confira a conexão.');return}
+ if(suspicious(data.chunks,settings.duration)){finish('Transcrição pouco confiável. Revise o idioma ou use uma letra sincronizada.');return}
+ const lines=phrases(data.chunks,settings.duration);
+ if(lines.length){
+ setP(x=>({...x,lines,captionText:lines.map(l=>l.time.toFixed(2)+' | '+l.text).join('\n')}));
+ }
+ finish(lines.length?'Letra gerada · '+lines.length+' frases. Revise antes de exportar.':'Nenhuma frase reconhecida. A montagem continua sem letra.');
+ };
+ worker.postMessage({samples,language},[samples.buffer]);
+ }catch{finish('Não foi possível processar a voz.')}
+ },500);
+ return ()=>{closed=true;controller.abort();clearTimeout(timer);clearTimeout(timeout);worker?.terminate()}
+ },[audio,settings.start,settings.duration,settings.artist,settings.title,settings.album,attempt,language,online,['audio','retrying','identifying','catalog','art'].includes(busy)]);
+ const plan=React.useMemo(()=>direct(settings),[settings.analysis,settings.start,settings.duration,settings.variant,settings.offset,settings.lines,settings.captionText]);
+ const p=React.useMemo(()=>({...settings,plan,loaded,open:opening(settings)}),[settings,plan,loaded]);
+ const player=useRef(null),audioInput=useRef(null),coverInput=useRef(null);
+ useEffect(()=>{setJob(j=>j?.status==="rendering"?j:null)},[settings]);
+ const set=(k,v)=>setP(x=>({...x,[k]:v}));
+ const [width,height]=dimensions(p.format),frames=p.open.frames,clipTime=projectClock(p,frame).clipTime;
+ useEffect(()=>{const ref=player.current;if(!ref)return;const time=({detail})=>setFrame(detail.frame),play=()=>setPlaying(true),pause=()=>setPlaying(false);ref.addEventListener('frameupdate',time);ref.addEventListener('play',play);ref.addEventListener('pause',pause);return()=>{ref.removeEventListener('frameupdate',time);ref.removeEventListener('play',play);ref.removeEventListener('pause',pause)}},[]);
+ const load=async(type,file)=>{if(!file)return;setBusy(type);setError('');setJob(null);try{
+ const result=await upload(type,file);player.current?.pause();player.current?.seekTo(0);
+ if(type==='audio'){
+ note('');
+ const reference=await matches(file).catch(()=>false);result.reference=reference;
+ const {start,duration}=highlight(result.analysis,result.duration);
+ autoCut.current=!reference;cues.current=[];pastCuts.current=[];choose('60');
+ const meta=await tags(file).catch(()=>({}));result.meta=meta;
+ if(reference){Object.assign(meta,referenceMetadata);meta.image=await jacket(result.url).catch(()=>null)}
+ const at=Math.max(0,(result.duration-12)*.43);
+ const sample=await vocalSamples(at,Math.min(result.duration,12)).catch(()=>null);
+ result.key=sample?await audioKey(sample).catch(()=>''):'';result.fp=sample?fingerprint(sample):'';
+ const saved=!reference&&(recalled(result.key)||recallFingerprint(result.fp));
+ const base={...(reference?referenceMetadata:saved||identity(file.name||result.name,meta)),album:reference?referenceMetadata.album:meta.album};
+ let allow=soundID;
+ if(!reference&&allow===null&&!online){
+ allow=window.confirm('Identificar música e buscar capa e letra sincronizada nesta aba?\n\nO AudD receberá até dois trechos de 12 segundos por música. Para completar dados ausentes, o app pode consultar Apple e LRCLIB com título, artista ou nome do arquivo. Cancelar mantém a importação local.');
+ setSoundID(allow);setOnline(allow)
+ }
+ const id=reference?{...base,source:'Edição de referência'}:base;
+ const {artist}=id;setCredit(id.source);
+ const artFile=meta.image?await upload('cover',meta.image).catch(()=>null):null;
+ setCover(artFile?'Capa da faixa':null);
+ setDemo(false);setAudio(result);setP(x=>({...x,offset:0,reference,year:id.year||meta.year,coverUrl:artFile?.url||'',coverId:artFile?.id||'',variant:0,audioId:result.id,audioUrl:result.url,analysis:result.analysis,start,duration,artist,album:base.album||'',title:id.title.slice(0,90),captionText:'',lines:[],layout:'record',theme:x.theme==='surf'?'surf':'roots'}))
+ if((allow||online)&&(reference||saved||base.source==='Metadados da faixa')){
+ const resolved=await findArt(base,result.duration,!!artFile);
+ setP(x=>({...x,artist:resolved.artist||x.artist,title:resolved.title||x.title,album:resolved.album||base.album||'',year:resolved.year||x.year}));
+ }else if(!reference&&(allow||online)){
+ const detected=await identify(base,result.duration,start||Math.min(30,result.duration*.28),allow,!!artFile);
+ setCredit(detected.source);
+ if(detected.artist!==artist||detected.title!==id.title||detected.album){
+ setP(x=>x.artist===artist&&x.title===id.title.slice(0,90)?{...x,title:detected.title,artist:detected.artist,album:detected.album||x.album,year:detected.year||x.year}:x);
+ if(allow||online)retry(x=>x+1)
+ }
+ }
+ }
+ else{note('Capa manual');setCover(file.name);setP(x=>({...x,coverId:result.id,coverUrl:result.url}))}
+ }catch(e){setError(e.message)}finally{setBusy('')}};
+ const importSubs=async e=>{
+ const file=e.target.files[0];e.target.value='';if(!file||!audio)return;
+ try{
+ const subtitles=subtitleRows(await file.text());
+ if(!subtitles.length)throw Error('Não encontrei tempos no LRC ou SRT.');
+ setError('');setAudio(x=>({...x,subtitles}));player.current?.seekTo(0)
+ }catch(e){setError(e.message)}
+ };
+ const changeStart=v=>{autoCut.current=false;choose('manual');setP(x=>({...x,start:v,duration:Math.min(x.duration,Math.max(1,(audio?.duration??60)-v))}))};
+ const render=async(automatic=false)=>{if(listening){if(!confirm('A letra ainda está em processamento. Exportar agora sem ela?'))return}else if(automatic!==true&&audio&&!p.captionText.trim()&&!confirm('Nenhuma legenda disponível. Exportar apenas a visualização musical?'))return;setError('');setJob({status:'rendering',progress:0});player.current?.pause();try{
+ const url=await encode(p,progress=>setJob({status:'rendering',progress}));
+ pending.current=false;const name=([p.artist,p.title].filter(Boolean).join(' - ').replace(/[^\p{L}\p{M}\p{N} ._-]/gu,'').trim().slice(0,100)||'RAI Motion')+'.mp4';
+ setLast({url,name});setSent(false);setJob({status:'done',url});
+ }catch(e){setError(e.message);setJob(null)}};
+ useEffect(()=>()=>{if(last?.url)URL.revokeObjectURL(last.url)},[last?.url]);
+ const waveform=React.useMemo(()=>Array.from({length:120},(_,i)=>{const a=p.analysis;if(!a?.levels?.length)return .12+Math.abs(Math.sin(i*1.9)*Math.cos(i*.13))*.48;const index=Math.min(a.levels.length-1,Math.floor(projectClock(p,frames*i/119).sourceTime*a.rate));if(index<0)return .01;return Math.max(.035,a.levels[index][0])}),[p,frames]);
+ const formatTime=s=>Math.floor(s/60)+':'+String(Math.floor(s)%60).padStart(2,'0');
+ useEffect(()=>{
+ if(!pending.current||!voice||listening||busy||!loaded||job||!audio)return;
+ pending.current=false;
+ if(autoExport)render(true)
+ },[listening,voice,busy,loaded,job,audio,p]);
+ const blocked=!!busy||job?.status==="rendering";
+ function alternate(){
+ if(!keepCut&&audio&&choice!=='all')selectCut(choice==='manual'?String(settings.duration):choice,true);
+ setP(x=>({...x,variant:(x.variant||0)+1,look:((x.look??0)+1)%11,theme:({roots:'surf',surf:'dub',dub:'roots'})[x.theme]}));
+ player.current?.seekTo(0)
+ }
+ function remember(){
+ try{localStorage.setItem(audio.key,JSON.stringify({artist:p.artist.trim(),title:p.title.trim()}));rememberFingerprint(audio.fp,p);setCredit('Salvo para este áudio neste navegador.')}
+ catch{setError('O navegador bloqueou o armazenamento local.')}
+ }
+ const auto=()=>{setP(x=>({...x,variant:(x.variant||0)+1,layout:'motion'}));player.current?.seekTo(0)};
+ return <div className="studio simpleStudio">
+ <style>{`.simpleStudio{max-width:1100px;margin:auto;padding:20px;display:block;height:auto;min-height:100vh}.simpleStudio header{position:static;display:flex;justify-content:space-between;margin-bottom:18px}.simpleStudio main{display:grid;grid-template-columns:minmax(230px,300px) minmax(0,1fr);height:auto;gap:20px}.simpleStudio .left,.simpleStudio .center{padding:16px;border:1px solid #ffffff18;border-radius:14px;overflow:visible;min-width:0}.simpleStudio .stage{min-height:0;padding:0;background:#101010}.simpleStudio label{display:block;margin:12px 0}.simpleStudio .media{width:100%}.simpleStudio details{margin:16px 0}.simpleStudio .styleChoice{display:flex;gap:8px}.simpleStudio .styleChoice button{flex:1;padding:14px 8px}.simpleStudio .styleChoice button[aria-pressed=true]{border:1px solid #e2c66a;background:#34342a}.simpleStudio .preview{margin:auto}.simpleStudio .delivery{margin-bottom:16px}@media(max-width:720px){.simpleStudio main{grid-template-columns:1fr}.simpleStudio .center{grid-row:1}.simpleStudio{padding:10px}}`}</style>
+ <header><div className="brand">RAI MOTION</div><button className="primary" disabled={blocked||!audio||!loaded} onClick={()=>render()}>Exportar MP4</button></header>
+ <div className="delivery" role="status">{busy?'Preparando música e capa…':listening?voice:job?.status==='rendering'?'Exportando '+Math.floor(job.progress*100)+'%':audio?voice:'Importe sua música para começar'} {last&&<a href={last.url} download={last.name}>Baixar MP4</a>}</div>
+ <main><aside className="left"><h2>1. Música</h2><input ref={audioInput} type="file" hidden onChange={e=>{load('audio',e.target.files[0]);e.target.value=''}}/><button className="media" disabled={blocked} onClick={()=>audioInput.current.click()}>♫ {audio?'Trocar música':'Importar música'}</button>
+ {audio&&<><p><b>{p.title}</b><br/>{p.artist}</p><small>{credit}</small><p>{p.coverUrl?<img src={p.coverUrl} alt="Capa do álbum" style={{width:100,borderRadius:5}}/>:'Capa oficial não encontrada'}</p><small>{artNote}</small></>}
+ <h2>2. Estilo</h2><div className="styleChoice"><button aria-pressed={p.theme==='roots'} onClick={()=>setP(x=>({...x,theme:'roots',layout:'record',look:0}))}>Roots Edit<br/><small>Reggae</small></button><button aria-pressed={p.theme==='surf'} onClick={()=>setP(x=>({...x,theme:'surf',layout:'record',look:0}))}>Natural Edit<br/><small>Ocean Motion</small></button></div>
+ <h2>3. Vídeo</h2><label>Formato<select value={p.format} onChange={e=>set('format',e.target.value)}><option value="vertical">Vertical · 9:16</option><option value="square">Quadrado · 1:1</option><option value="wide">Horizontal · 16:9</option></select></label><label>Duração<select disabled={!audio||blocked} value={choice} onChange={e=>selectCut(e.target.value)}><option value="30">30 segundos</option><option value="60">1 minuto</option><option value="90">1 minuto e 30</option><option value="all">Faixa inteira</option></select></label>
+ <details><summary>Corrigir música ou letra</summary><label>Artista<input value={p.artist} onChange={e=>set('artist',e.target.value)}/></label><label>Título<input value={p.title} onChange={e=>set('title',e.target.value)}/></label><button disabled={!audio||blocked} onClick={artOnly}>Buscar capa</button><input ref={coverInput} type="file" hidden accept="image/*" onChange={e=>load('cover',e.target.files[0])}/><button onClick={()=>coverInput.current.click()}>Importar capa</button><button disabled={!audio||blocked||listening} onClick={()=>{setOnline(true);retry(n=>n+1)}}>Buscar letra novamente</button><label>Ajuste da letra: {(p.offset||0).toFixed(1)} s<input type="range" min="-5" max="5" step="0.1" value={p.offset||0} onChange={e=>set('offset',+e.target.value)}/></label><label>Importar LRC/SRT<input type="file" accept=".lrc,.srt" onChange={importSubs}/></label><textarea rows={5} value={p.captionText} onChange={e=>setP(x=>({...x,captionText:e.target.value,lines:[]}))}/><label>Chave AudD (opcional)<input type="password" value={token} onChange={e=>setToken(e.target.value)}/></label><button disabled={!audio||blocked||!token} onClick={()=>{if(confirm('Enviar trecho ao AudD?'))again()}}>Reconhecer pelo áudio</button></details></aside>
+ <section className="center"><div className="stage"><div className="preview" style={{aspectRatio:width+'/'+height,width:width>height?'100%':'min(100%, 48vh)'}}><Player ref={player} component={Scene} inputProps={{project:p}} durationInFrames={frames} compositionWidth={width} compositionHeight={height} fps={p.fps} style={{width:'100%',height:'100%'}} loop acknowledgeRemotionLicense/></div></div><div className="transport"><button onClick={()=>player.current?.toggle()}>{playing?'Pausar':'Reproduzir'}</button><span>{formatTime(frame/p.fps)} / {formatTime(frames/p.fps)}</span></div><input aria-label="Posição" type="range" min="0" max={frames-1} value={Math.min(frame,frames-1)} onChange={e=>player.current?.seekTo(+e.target.value)}/>{error&&<p role="alert">{error}</p>}</section>
+ </main><footer><span>RAI MOTION · Estúdio 2</span><span>Processamento no navegador</span></footer>
+ </div>
+}
+createRoot(document.getElementById('root')).render(<App/>);
