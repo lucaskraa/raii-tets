@@ -3,7 +3,7 @@ import {photos} from './photos.js';
 import {projectClock} from './clock.js';
 import {signals} from './model.js';
 import {SURF,surfBack,tribalBack,tribeColors} from './themes.js';
-const LEAD=.22;
+const LEAD=0;
 const SCRIPT='"Script","Display",cursive';
 const SEA=['#ffd23c','#ff4f9a','#38e1ff','#ff8a1f','#5dffc0'];
 const back=x=>{x=clamp(x)-1;return 1+x*x*(2.4*x+1.4)};
@@ -161,9 +161,9 @@ function lyrics(c,p,frame,W,H,cover){
   const width=widths.reduce((a,b)=>a+b,0)+space*(texts.length-1);
   let x=left?-maxW/2:-width/2;
   m.row.forEach((w,q)=>{
-   const local=state.t-(line.time+(w.at-line.time)*.55);
-   if(local>=-.02){
-    const e=out((local+.03)/.11);
+   const local=state.t-w.at;
+   if(local>=0){
+    const e=out((local+.025)/.075);
     let color=big?(n%3===0?'#fff':accent):(w===hero&&n%3===2)?(natural?'#f7e11b':accent):light?'#080808':'#fafaf7';
     const pal=natural?SURF[Math.floor(n/2)%5]:tribal?tribeColors(Math.floor(n/2)):null;
     if(pal)color=w===hero||big?pal[3]:pal[1];
